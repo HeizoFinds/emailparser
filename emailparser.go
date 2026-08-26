@@ -11,6 +11,8 @@ import (
 	"mime/multipart"
 	"mime/quotedprintable"
 	"net/mail"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -42,9 +44,9 @@ var eml Email
 // Read a MIME multipart email from stdio and explode its MIME parts into
 // separated files, one for each part.
 func Parse(inp []byte) *Email {
+	// Reset the global email struct
+	eml = Email{}
 
-	//  Parse the message to separate the Header and the Body with mail.ReadMessage()
-	// m, err := mail.ReadMessage(os.Stdin)
 	reader := bytes.NewReader(inp)
 	m, err := mail.ReadMessage(reader)
 	if err != nil {
@@ -52,9 +54,7 @@ func Parse(inp []byte) *Email {
 		return &eml
 	}
 
-	// Display only the main headers of the message. The "From","To" and "Subject" headers
-	// have to be decoded if they were encoded using RFC 2047 to allow non ASCII characters.
-	// We use a mime.WordDecode for that.
+	// Display only the main headers of the message
 	dec := new(mime.WordDecoder)
 
 	eml.From, err = dec.DecodeHeader(m.Header.Get("From"))
@@ -81,15 +81,33 @@ func Parse(inp []byte) *Email {
 	mediaType, params, err := mime.ParseMediaType(m.Header.Get("Content-Type"))
 	if err != nil {
 		eml.Error = err.Error()
+		return &eml
 	}
 
-	if !strings.HasPrefix(mediaType, "multipart/") {
-		eml.Error = "not a multipart MIME message"
+	if strings.HasPrefix(mediaType, "multipart/") {
+		// Handle multipart MIME messages
+		parsePart(m.Body, params["boundary"], 1)
+	} else {
+		// Handle single-part MIME messages
+		handleSinglePart(m.Body, mediaType, m.Header)
 	}
 
-	// Recursivey parsed the MIME parts of the Body, starting with the first
-	// level where the MIME parts are separated with params["boundary"].
-	parsePart(m.Body, params["boundary"], 1)
+	// ONLY extract from HTML if text/plain was not found
+	if eml.BodyText == "" {
+		fmt.Printf("BodyText empty, trying to extract from HTML...\n")
+
+		updatedEml, i := ExtractBodyFromHtmlAttachment(eml)
+		eml = *updatedEml
+
+		if i > 0 {
+			// Remove the attachment that was used for body extraction
+			eml.Attachments[i] = eml.Attachments[len(eml.Attachments)-1]
+			eml.Attachments = eml.Attachments[:len(eml.Attachments)-1]
+		}
+	} else {
+		fmt.Printf("BodyText exists (%d chars), skipping HTML extraction\n", len(eml.BodyText))
+	}
+
 	return &eml
 }
 
@@ -101,22 +119,30 @@ func Parse(inp []byte) *Email {
 // if you wish). If no attachment used it will return -1
 func ExtractBodyFromHtmlAttachment(eml Email, attachmentID ...int) (*Email, int) {
 
-	// First check if BodyHtml has content for those cases where only BodyHtml was sent without BodyText
-	if len(eml.BodyHtml) > 0 {
-		eml.BodyText = htmlToText(eml.BodyHtml)
+	// If BodyText already exists, don't overwrite it
+	if len(eml.BodyText) > 0 {
+		fmt.Printf("**************************BodyText already exists, not overwriting\n")
 		return &eml, -1
-	} else {
+	}
 
-		for i := 0; i < len(eml.Attachments); i++ {
-			if eml.Attachments[i].Mimetype == "text/html" {
-				eml.BodyText = htmlToText(string(eml.Attachments[i].Data))
-				eml.BodyHtml = string(eml.Attachments[i].Data)
-				return &eml, i
-			}
+	// Check if BodyHtml has content (from text/html MIME part)
+	if len(eml.BodyHtml) > 0 {
+		eml.BodyText = HtmlToText(eml.BodyHtml)
+		fmt.Printf("**************************eml.BodyText from BodyHtml: %s\n", eml.BodyText)
+		return &eml, -1
+	}
+
+	// Look for HTML attachment
+	for i := 0; i < len(eml.Attachments); i++ {
+		if eml.Attachments[i].Mimetype == "text/html" {
+			eml.BodyText = HtmlToText(string(eml.Attachments[i].Data))
+			eml.BodyHtml = string(eml.Attachments[i].Data)
+			fmt.Printf("**************************eml.BodyText from HTML attachment: %s\n", eml.BodyText)
+			return &eml, i
 		}
 	}
-	// return same input object as probably no body is in the email
 
+	// No text found anywhere
 	return &eml, -1
 }
 
@@ -166,11 +192,14 @@ loopDomTest:
 
 }
 
-func htmlToText(inp string) string {
+func HtmlToText(inp string) string {
+	// Do NOT call DecodeQuotedPrintable here - the HTML has already been QP-decoded
+	// by writePart/handleSinglePart. Running it again corrupts URLs containing =XX
+	// sequences (e.g. =26 → &, =ed → garbage).
+	// Do NOT call DecodeHTMLEntities either - the HTML parser handles entity decoding.
 	doc, err := html.Parse(strings.NewReader(inp))
 	if err != nil {
 		return htmlToTextTokenizer(inp)
-
 	}
 
 	var result strings.Builder
@@ -230,6 +259,9 @@ func handleLink(n *html.Node, result *strings.Builder) {
 	}
 
 	text := strings.TrimSpace(linkText.String())
+
+	text = cleanURL(text)
+
 	if text == "" {
 		text = href // Use URL as text if no text content
 	}
@@ -247,9 +279,64 @@ func handleLink(n *html.Node, result *strings.Builder) {
 	result.WriteString(" ")
 }
 
+func cleanURLsInText(text string) string {
+	fmt.Printf("DEBUG: cleanURLsInText called with text length: %d\n", len(text))
+
+	urlRegex := regexp.MustCompile(`<?https?://[^\s<>]+>?`)
+
+	matches := urlRegex.FindAllString(text, -1)
+	fmt.Printf("DEBUG: Found %d URLs\n", len(matches))
+
+	result := urlRegex.ReplaceAllStringFunc(text, func(match string) string {
+		fmt.Printf("DEBUG: Processing URL: %s\n", match)
+		cleaned := cleanURL(match)
+		if cleaned != match {
+			fmt.Printf("DEBUG: URL cleaned: %s → %s\n", match, cleaned)
+		}
+		return cleaned
+	})
+
+	return result
+}
+
+func cleanURL(rawURL string) string {
+	original := rawURL
+
+	// Strip angle brackets
+	rawURL = strings.Trim(rawURL, "<>")
+	rawURL = strings.TrimSpace(rawURL)
+
+	// Only decode HTML entities if present
+	if strings.Contains(rawURL, "&amp;") || strings.Contains(rawURL, "&lt;") ||
+		strings.Contains(rawURL, "&gt;") || strings.Contains(rawURL, "&quot;") {
+		before := rawURL
+		rawURL = DecodeHTMLEntities(rawURL)
+		fmt.Printf("HTML entity decode: %s → %s\n", before, rawURL)
+	}
+
+	// Only fix corruption patterns if they exist
+	if strings.Contains(rawURL, "query$") || strings.Contains(rawURL, "api$") {
+		before := rawURL
+		rawURL = strings.ReplaceAll(rawURL, "query$", "query=")
+		rawURL = strings.ReplaceAll(rawURL, "api$", "api=")
+		fmt.Printf("Corruption fix: %s → %s\n", before, rawURL)
+	}
+
+	// Log if anything changed
+	if original != rawURL {
+		fmt.Printf("URL cleaned: %s → %s\n", original, rawURL)
+	}
+
+	return rawURL
+}
+
 // Alternative approach using tokenizer with better state tracking
 func htmlToTextTokenizer(inp string) string {
+
+	fmt.Println("Choosing htmlToTextTokenizer")
+	// Do NOT decode QP or HTML entities here - already handled upstream
 	tokenizer := html.NewTokenizer(strings.NewReader(inp))
+
 	var result strings.Builder
 	var tagStack []string
 
@@ -319,6 +406,46 @@ func htmlToTextTokenizer(inp string) string {
 	}
 }
 
+// DecodeQuotedPrintable handles quoted-printable encoding (=XX format)
+func DecodeQuotedPrintable(input string) string {
+	// Handle soft line breaks (= at end of line)
+	input = regexp.MustCompile(`=\r?\n`).ReplaceAllString(input, "")
+
+	reader := quotedprintable.NewReader(strings.NewReader(input))
+	decoded, err := io.ReadAll(reader)
+	if err != nil {
+		// If decoding fails, return original
+		return input
+	}
+	return string(decoded)
+}
+
+// DecodeHTMLEntities handles both named (&amp;) and numeric (&#39;, &#x27;) HTML entities
+func DecodeHTMLEntities(input string) string {
+	// First handle numeric entities (&#39; and &#x27;)
+	numericEntityRegex := regexp.MustCompile(`&#(\d+);`)
+	input = numericEntityRegex.ReplaceAllStringFunc(input, func(match string) string {
+		numStr := match[2 : len(match)-1] // Remove &#  and ;
+		if num, err := strconv.Atoi(numStr); err == nil {
+			return string(rune(num))
+		}
+		return match
+	})
+
+	// Handle hexadecimal numeric entities (&#x27;)
+	hexEntityRegex := regexp.MustCompile(`&#x([0-9a-fA-F]+);`)
+	input = hexEntityRegex.ReplaceAllStringFunc(input, func(match string) string {
+		hexStr := match[3 : len(match)-1] // Remove &#x and ;
+		if num, err := strconv.ParseInt(hexStr, 16, 32); err == nil {
+			return string(rune(num))
+		}
+		return match
+	})
+
+	// Use html.UnescapeString for named entities (&amp;, &lt;, etc.)
+	return html.UnescapeString(input)
+}
+
 func isBlockElement(tag string) bool {
 	blockElements := map[string]bool{
 		"p": true, "div": true, "br": true,
@@ -364,46 +491,61 @@ func writePart(part *multipart.Part, filename string, mediaType string) {
 
 	content_transfer_encoding := strings.ToUpper(part.Header.Get("Content-Transfer-Encoding"))
 
+	var decoded_content []byte
+
 	switch {
 
 	case strings.Compare(content_transfer_encoding, "BASE64") == 0:
-		decoded_content, err := base64.StdEncoding.DecodeString(string(part_data))
+
+		decoded_content, err = base64.StdEncoding.DecodeString(string(part_data))
 		if err != nil {
-			eml.Error = err.Error()
-		} else {
-			// ioutil.WriteFile(filename, decoded_content, 0644)
-			var atch Attachments
-			atch.Filename = filename
-			atch.Mimetype = mediaType
-			atch.Data = decoded_content
-			eml.Attachments = append(eml.Attachments, atch)
+			eml.Error += fmt.Sprintf("BASE64 decode warning: %s\n", err.Error())
 		}
+		// if err != nil {
+		// 	eml.Error = err.Error()
+		// } else {
+		// 	// ioutil.WriteFile(filename, decoded_content, 0644)
+		// 	var atch Attachments
+		// 	atch.Filename = filename
+		// 	atch.Mimetype = mediaType
+		// 	atch.Data = decoded_content
+		// 	eml.Attachments = append(eml.Attachments, atch)
+		// }
 
 	case strings.Compare(content_transfer_encoding, "QUOTED-PRINTABLE") == 0:
-		decoded_content, err := io.ReadAll(quotedprintable.NewReader(bytes.NewReader(part_data)))
+		decoded_content, err = io.ReadAll(quotedprintable.NewReader(bytes.NewReader(part_data)))
 		if err != nil {
-			eml.Error = err.Error()
-		} else {
-			// ioutil.WriteFile(filename, decoded_content, 0644)
-			var atch Attachments
-			atch.Filename = filename
-			atch.Mimetype = mediaType
-			atch.Data = decoded_content
-			eml.Attachments = append(eml.Attachments, atch)
+			eml.Error += fmt.Sprintf("QUOTED-PRINTABLE decode warning: %s\n", err.Error())
 		}
+		// else {
+		// 	// ioutil.WriteFile(filename, decoded_content, 0644)
+		// 	var atch Attachments
+		// 	atch.Filename = filename
+		// 	atch.Mimetype = mediaType
+		// 	atch.Data = decoded_content
+		// 	eml.Attachments = append(eml.Attachments, atch)
+		// }
 
 	default:
 		// ioutil.WriteFile(filename, part_data, 0644)
-		var atch Attachments
-		atch.Filename = filename
-		atch.Mimetype = mediaType
-		atch.Data = part_data
-		eml.Attachments = append(eml.Attachments, atch)
-		if mediaType == "text/plain" {
-			eml.BodyText = string(part_data)
-		} else if mediaType == "text/html" {
-			eml.BodyHtml = string(part_data)
+		decoded_content = part_data
+		if (mediaType == "text/plain" || mediaType == "text/html") && isLikelyBase64(part_data) {
+			if testDecoded, testErr := base64.StdEncoding.DecodeString(string(part_data)); testErr == nil {
+				decoded_content = testDecoded
+			}
 		}
+	}
+
+	var atch Attachments
+	atch.Filename = filename
+	atch.Mimetype = mediaType
+	atch.Data = decoded_content
+	eml.Attachments = append(eml.Attachments, atch)
+
+	if mediaType == "text/plain" {
+		eml.BodyText = cleanURLsInText(string(decoded_content))
+	} else if mediaType == "text/html" {
+		eml.BodyHtml = string(decoded_content)
 	}
 }
 
@@ -445,5 +587,142 @@ func parsePart(mime_data io.Reader, boundary string, index int) {
 			filename := buildFileName(new_part, boundary, 1)
 			writePart(new_part, filename, mediaType)
 		}
+	}
+}
+
+func isLikelyBase64(data []byte) bool {
+	// Convert to string for easier checking
+	str := string(data)
+
+	// Remove whitespace and newlines
+	str = strings.ReplaceAll(str, " ", "")
+	str = strings.ReplaceAll(str, "\n", "")
+	str = strings.ReplaceAll(str, "\r", "")
+	str = strings.ReplaceAll(str, "\t", "")
+
+	// Check if empty after cleanup
+	if len(str) == 0 {
+		return false
+	}
+
+	// Base64 strings should be divisible by 4 (with padding)
+	if len(str)%4 != 0 {
+		return false
+	}
+
+	// Check if all characters are valid base64 characters
+	base64Regex := regexp.MustCompile(`^[A-Za-z0-9+/]*={0,2}$`)
+	if !base64Regex.MatchString(str) {
+		return false
+	}
+
+	// Additional heuristic: base64 encoded text usually has a good mix of characters
+	// and is typically longer than the original (due to encoding overhead)
+	if len(str) < 4 {
+		return false
+	}
+
+	// Try to decode and see if it produces readable text
+	decoded, err := base64.StdEncoding.DecodeString(str)
+	if err != nil {
+		return false
+	}
+
+	// Check if decoded content looks like text (has printable characters)
+	printableCount := 0
+	for _, b := range decoded {
+		if b >= 32 && b <= 126 || b == '\n' || b == '\r' || b == '\t' {
+			printableCount++
+		}
+	}
+
+	// If more than 80% of characters are printable, it's likely text that was base64 encoded
+	return float64(printableCount)/float64(len(decoded)) > 0.8
+}
+
+func handleSinglePart(body io.Reader, mediaType string, header mail.Header) {
+	// Read the entire body
+	bodyData, err := io.ReadAll(body)
+	if err != nil {
+		eml.Error = err.Error()
+		return
+	}
+
+	// Get the content transfer encoding
+	contentTransferEncoding := strings.ToUpper(header.Get("Content-Transfer-Encoding"))
+
+	var decodedContent []byte
+
+	switch contentTransferEncoding {
+	case "BASE64":
+		// Remove any whitespace/newlines from base64 content
+		cleanedBody := strings.ReplaceAll(string(bodyData), "\n", "")
+		cleanedBody = strings.ReplaceAll(cleanedBody, "\r", "")
+		cleanedBody = strings.ReplaceAll(cleanedBody, " ", "")
+
+		decodedContent, err = base64.StdEncoding.DecodeString(cleanedBody)
+		if err != nil {
+			eml.Error = fmt.Sprintf("Base64 decode error: %v", err)
+			return
+		}
+
+	case "QUOTED-PRINTABLE":
+		decodedContent, err = io.ReadAll(quotedprintable.NewReader(bytes.NewReader(bodyData)))
+		if err != nil {
+			eml.Error = fmt.Sprintf("Quoted-printable decode error: %v", err)
+			return
+		}
+
+	case "7BIT", "8BIT", "BINARY", "":
+		// No encoding or simple encodings
+		decodedContent = bodyData
+
+	default:
+		// Unknown encoding, treat as-is
+		decodedContent = bodyData
+	}
+
+	// Store the decoded content based on media type
+	switch {
+	case strings.HasPrefix(mediaType, "text/plain"):
+		eml.BodyText = cleanURLsInText(string(decodedContent))
+
+	case strings.HasPrefix(mediaType, "text/html"):
+		eml.BodyHtml = string(decodedContent)
+		// Also convert HTML to text for BodyText
+		eml.BodyText = HtmlToText(string(decodedContent))
+
+	default:
+		// For other content types, treat as attachment
+		filename := fmt.Sprintf("attachment.%s", getExtensionFromMediaType(mediaType))
+		var atch Attachments
+		atch.Filename = filename
+		atch.Mimetype = mediaType
+		atch.Data = decodedContent
+		eml.Attachments = append(eml.Attachments, atch)
+	}
+}
+
+// Helper function to get file extension from media type
+func getExtensionFromMediaType(mediaType string) string {
+	extensions, err := mime.ExtensionsByType(mediaType)
+	if err == nil && len(extensions) > 0 {
+		return extensions[0][1:] // Remove the leading dot
+	}
+
+	// Fallback for common types
+	switch mediaType {
+	case "text/plain":
+		return "txt"
+	case "text/html":
+		return "html"
+	case "application/pdf":
+		return "pdf"
+	case "image/jpeg":
+		return "jpg"
+	case "image/png":
+		return "png"
+	default:
+		return "bin"
 	}
 }
