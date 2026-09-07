@@ -226,8 +226,12 @@ func extractText(n *html.Node, result *strings.Builder) {
 			// Handle links specially
 			handleLink(n, result)
 			return
-		case "br", "p", "div", "h1", "h2", "h3", "h4", "h5", "h6":
-			// Add line breaks for block elements
+		case "br", "p", "div", "h1", "h2", "h3", "h4", "h5", "h6",
+			"ul", "ol", "li", "blockquote", "pre":
+			// Add line breaks for block elements. List items (li/ul/ol) are
+			// included because HTML mail commonly lays out one field per <li>
+			// (e.g. Geocaching's "Name: / Created by: / Type:" notification
+			// body); without this every item collapses onto a single line.
 			for c := n.FirstChild; c != nil; c = c.NextSibling {
 				extractText(c, result)
 			}

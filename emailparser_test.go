@@ -1,6 +1,7 @@
 package emailparser
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -47,6 +48,41 @@ func TestParse(t *testing.T) {
 	if emlObject.Error != "" {
 		t.Errorf("TestParse got error %+v", emlObject.Error)
 	}
+}
+
+// HTML mail (e.g. Geocaching notifications) lays out one field per <li>.
+// HtmlToText must keep each item on its own line, not collapse the list.
+func TestHtmlToTextListItemsOnSeparateLines(t *testing.T) {
+	html := `<p>A new geocache was just published:</p>
+<ul>
+<li><strong>Name:</strong> <a href="https://coord.info/GCBXFVT">Kaplnka (GCBXFVT)</a></li>
+<li><strong>Created by:</strong> max1m8</li>
+<li><strong>Type:</strong> Multi-cache</li>
+</ul>`
+
+	got := HtmlToText(html)
+
+	for _, want := range []string{"Name:", "Created by:", "Type:"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in output:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "max1m8 Type:") {
+		t.Errorf("list items collapsed onto one line:\n%s", got)
+	}
+	nameLine := lineContaining(got, "Name:")
+	if strings.Contains(nameLine, "Created by:") {
+		t.Errorf("Name and Created by on same line: %q", nameLine)
+	}
+}
+
+func lineContaining(s, sub string) string {
+	for _, ln := range strings.Split(s, "\n") {
+		if strings.Contains(ln, sub) {
+			return ln
+		}
+	}
+	return ""
 }
 
 func TestError(t *testing.T) {
